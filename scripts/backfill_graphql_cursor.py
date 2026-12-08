@@ -556,7 +556,13 @@ async def _capture_fresh_template(
         for index in range(1, max_scrolls + 1):
             # Aller au bas du DOM courant déclenche plus fiablement la
             # pagination qu'un simple scroll relatif après plusieurs reprises.
-            await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+            await page.evaluate("""() => {
+                // Facebook peut remplacer temporairement le body pendant le chargement.
+                const root = document.scrollingElement || document.documentElement || document.body;
+                if (!root) return false;
+                window.scrollTo(0, root.scrollHeight);
+                return true;
+            }""")
             await asyncio.sleep(4.0)
 
             if tasks:
