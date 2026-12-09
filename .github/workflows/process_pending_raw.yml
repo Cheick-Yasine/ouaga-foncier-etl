@@ -1,0 +1,78 @@
+name: Traitement des RAW en attente vers Neon
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirmation:
+        description: "Saisir TRAITER pour autoriser le traitement des RAW en attente"
+        required: true
+        type: string
+        default: "ANNULER"
+      batch_size:
+        description: "Nombre de RAW par lot (500 recommandé)"
+        required: true
+        type: choice
+        options: ["100", "250", "500"]
+        default: "500"
+      max_batches:
+        description: "Nombre maximal de lots (0 = tous les lots)"
+        required: true
+        type: string
+        default: "0"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ouaga-foncier-etl
+  cancel-in-progress: false
+
+jobs:
+  process-pending:
+    if: ${{ github.event.inputs.confirmation == 'TRAITER' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Récupérer le dépôt
+        uses: actions/checkout@v4
+
+      - name: Installer Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12.7"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Installer les dépendances
+        run: pip install -r requirements.txt
+
+      - name: Vérifier les secrets requis
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        shell: bash
+        run: |
+          test -n "$DATABASE_URL" || { echo "::error::Secret DATABASE_URL manquant"; exit 1; }
+          test -n "$OPENAI_API_KEY" || { echo "::error::Secret OPENAI_API_KEY manquant"; exit 1; }
+
+      - name: Traiter les RAW en attente
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: |
+          python scripts/process_pending_raw_batches.py \
+            --batch-size "${{ github.event.inputs.batch_size }}" \
+            --max-batches "${{ github.event.inputs.max_batches }}"
+
+      - name: Publier le rapport de traitement
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rapport-traitement-raw-${{ github.run_id }}
+          path: |
+            data/processed/annonces_*.csv
+            data/processed/rejetes_*.json
+            data/processed/annonces.xlsx
+          retention-days: 30
+          if-no-files-found: warn
