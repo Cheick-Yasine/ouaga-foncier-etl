@@ -95,10 +95,15 @@ def _fetch_pending(
     end_exclusive: datetime | None,
     scan_limit: int,
     batch_size: int,
+    deferred_ids: set[str] | None = None,
 ) -> tuple[list[tuple[str, dict[str, Any]]], list[str]]:
     """Retourne (à traiter, déjà présents en annonces à marquer processed)."""
     conditions = ["r.processed = FALSE"]
     params: list[Any] = []
+
+    if deferred_ids:
+        conditions.append("NOT (r.post_id = ANY(%s))")
+        params.append(list(deferred_ids))
 
     if group_id:
         conditions.append("r.groupe_id = %s")
@@ -201,6 +206,7 @@ async def run(args: argparse.Namespace) -> int:
     total_candidats = 0
     total_valides = 0
     batch_number = 0
+    deferred_ids: set[str] = set()
 
     # IMPORTANT : ne pas garder une connexion Neon ouverte pendant les longs
     # appels OpenAI. Neon peut fermer une connexion restée inactive plusieurs
@@ -233,6 +239,7 @@ async def run(args: argparse.Namespace) -> int:
                 end_exclusive=end_exclusive,
                 scan_limit=scan_limit,
                 batch_size=args.batch_size,
+                deferred_ids=deferred_ids,
             )
 
             if already:
@@ -274,14 +281,37 @@ async def run(args: argparse.Namespace) -> int:
             )
             raise
 
-        # Connexion FRAÎCHE après le LLM : marque le lot uniquement lorsque
-        # le pipeline regex -> OpenAI -> Neon a réussi complètement.
+        # Les erreurs API/validation ne doivent pas être considérées comme
+        # traitées : on les laisse pending pour une relance ultérieure, et on
+        # les exclut seulement du reste de CE run pour éviter une boucle.
+        audit_path = result.chemin_csv_run.with_name(
+            result.chemin_csv_run.name.replace("annonces_", "rejetes_", 1).replace(".csv", ".json")
+        )
+        failed_ids: set[str] = set()
+        if audit_path.exists():
+            audit_rows = json.loads(audit_path.read_text(encoding="utf-8"))
+            failed_ids = {
+                str(row.get("id"))
+                for row in audit_rows
+                if row.get("motif_rejet") == "echec_api_ou_validation" and row.get("id")
+            }
+        deferred_ids.update(failed_ids)
+        ids_to_mark = [post_id for post_id in ids if post_id not in failed_ids]
+        if failed_ids:
+            print(
+                f"{len(failed_ids)} RAW avec échec OpenAI/validation restent pending "
+                "et seront retentés lors d'un prochain run."
+            )
+
+        # Connexion FRAÎCHE après le LLM : seuls les RAW sans échec technique
+        # sont marqués processed. Les rejets métier (regex ou LLM invalide)
+        # sont bien comptabilisés comme traités et conservés dans l'audit.
         with psycopg.connect(
             config.DATABASE_URL,
             autocommit=True,
             connect_timeout=15,
         ) as conn:
-            _mark_processed(conn, ids)
+            _mark_processed(conn, ids_to_mark)
             pending_now = _count_pending(conn, group_id=args.group_id)
 
         total_bruts += result.nb_posts_bruts
@@ -312,6 +342,7 @@ async def run(args: argparse.Namespace) -> int:
     print(f"RAW traités              : {total_bruts}")
     print(f"Candidats LLM            : {total_candidats}")
     print(f"Annonces valides/upsert  : {total_valides}")
+    print(f"RAW différés (échec API)  : {len(deferred_ids)}")
     print(f"Pending restant groupe   : {pending_final}")
     print(
         "\nLes nouveaux RAW capturés après ce traitement pourront être "
